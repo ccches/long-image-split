@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 工具与编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 凭据与本地产物：本项目不需要任何密钥，列出来是防止日后误提交
+.env
+.env.*
+*.key
+*.pem
+*.log
+.pytest_cache/
+
+# 本地跑出来的切片：示例切片刻意提交，其余忽略
+slices/
+!examples/slices/
+
+# 测试临时输出
+tests/_out/

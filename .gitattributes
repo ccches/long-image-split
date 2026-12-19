@@ -1,0 +1,8 @@
+# 统一行尾：仓库内一律 LF，检出时按各平台习惯转换。
+# 不加这个，Windows 上提交的文件会带 CRLF，macOS/Linux 贡献者的 diff 会满屏噪音。
+* text=auto eol=lf
+
+# 二进制文件不做行尾转换
+*.png binary
+*.jpg binary
+*.jpeg binary
