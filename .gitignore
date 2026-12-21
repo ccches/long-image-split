@@ -27,3 +27,17 @@ slices/
 
 # 测试临时输出
 tests/_out/
+
+# 本地原图、阅读草稿和导出文件可能带有私人内容
+/提取结果/
+/private/
+/output/
+/demo-output/
+/plan/
+long-read-*/
+draft.txt
+lines.json
+check_*.png
+*_w[0-9]*.png
+seams.png
+*.pdf

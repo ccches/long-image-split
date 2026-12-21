@@ -1,88 +1,92 @@
 # long-image-split
 
-把一张超长竖图（长截图、聊天记录、文章长图、表格长图）**按空白行智能切成多张切片**——每片宽高比接近 3:2，文字不再被压成一条缝；可选再把切片拼成一个多页 PDF。
+把一张竖向长截图切成便于阅读的小图，或导出一页一张的 PDF。也可以用本地 OCR 提取文字和表格，保留需要核对的原图区域。
 
-只依赖 Pillow，单文件脚本，零配置。
+支持 **Python 命令行** 和 **Agent Skill**。切片与 PDF 只需 Pillow，文字识别按需安装。脚本在本机处理图片，无需 API 密钥。
 
-## 先看效果
+[快速开始](#快速开始) · [作为技能使用](#作为技能使用) · [提取文字和表格](#提取文字和表格) · [切片与分页](#切片与分页) · [命令行与 Python API](docs/usage.md)
 
-- 原图：[`examples/demo_long.png`](examples/demo_long.png)（480×1790，6 个内容块）
-- 切完：[`examples/slices/slice_01.png`](examples/slices/slice_01.png)、`slice_02.png`、`slice_03.png`（每片 480×不到 800，切点都落在内容块之间的空白行上）
+![一张环湖行程长图沿两处空白分成三张，插画、行程表和清单各占一张](examples/preview.png)
 
-```bash
-python scripts/smart_split_long_image.py examples/demo_long.png -o examples/slices
-```
+[查看示例原图](examples/lakeside.png) · 720 × 2370 像素 · 示例中的行程和地点均为虚构。
 
-## 特性
+## 快速开始
 
-- **空白行优先**：从目标高度向上回溯最多 40% 片高，找到纯色空白行才下刀，不劈开一行字
-- **硬切留重叠**：无空白行可找（长表格、满屏截图）时硬切，并保留最多 80 像素重叠，宁可重复几行不丢一行
-- **比例正常不折腾**：高 / 宽 ≤ 2.2 时直接返回原图，不建目录、不产生文件
-- **格式跟随源图**：`.jpg` 切 `.jpg`，其余切 `.png`，也可用 `--format` 指定
-- **可选导出 PDF**：`--pdf out.pdf` 把切片一片一页拼成多页 PDF，页宽 595pt（≈ A4 宽）、等比无白边
-- **可当 Agent Skill 用**：根目录 `SKILL.md` 可直接装进支持 Skills 的 AI 助手
-
-## 安装
-
-需要 Python 3.8 或更高版本。
+下载并解压仓库，或通过 Git 克隆。进入包含 `SKILL.md` 的目录，使用 Python 3.8 或更高版本运行以下命令。
 
 ```bash
-pip install pillow
+python -m pip install -r requirements.txt
+python scripts/smart_split_long_image.py examples/lakeside.png -o output/trip --cut-policy widest --pdf output/trip.pdf --json
 ```
 
-脚本本身只有 `scripts/smart_split_long_image.py` 一个文件，没有其他必装依赖。
+打开 `output/trip/` 查看三张切片，或打开 `output/trip.pdf` 查看三页 PDF。示例中的两个切口分别落在第 765 和 1564 像素处，行程表完整保留在第二页。换成自己的图片时，建议使用新的输出目录和 PDF 文件名，避免覆盖同名文件。
 
-## 用法
+## 作为技能使用
 
-### 命令行
+将 [SKILL.md](SKILL.md)、[scripts/](scripts/) 和 [references/](references/) 一起放在客户端的 `long-image-split/` 技能目录中。使用 Codex 时可放在 `~/.agents/skills/long-image-split/`，使用 WorkBuddy 时可放在 `~/.workbuddy/skills/long-image-split/`。确保客户端使用的 Python 已安装 Pillow。
+
+附上原图后，可以试试这些说法。
+
+> 帮我总结这张聊天长截图，标出最后确定的时间和地点。
+
+> 把这张账单转成表格。逐行核对金额，看不清的地方标出来。
+
+> 按章节把这张长图分成多页 PDF，尽量把标题和正文放在一起。
+
+脚本负责生成切片、草稿和核验图。摘要、语义判断和最终校对由能看图的 Agent 完成。
+
+## 提取文字和表格
+
+需要自动识别时，在同一个 Python 环境中安装可选依赖。
 
 ```bash
-python scripts/smart_split_long_image.py 长图.jpg                     # 输出到 ./slices/slice_01.png ...
-python scripts/smart_split_long_image.py 长图.jpg -o 切片目录           # 指定输出目录
-python scripts/smart_split_long_image.py 长图.jpg --ratio 1.5          # 目标片高/宽（默认 1.5）
-python scripts/smart_split_long_image.py 长图.jpg --tolerance 12       # 空白行亮度极差阈值（默认 12）
-python scripts/smart_split_long_image.py 长图.jpg --format jpg         # 切片格式，默认跟随源图
-python scripts/smart_split_long_image.py 长图.jpg --pdf 高清.pdf        # 切完再拼多页 PDF
-python scripts/smart_split_long_image.py 长图.jpg -q                   # 安静模式
+python -m pip install -r requirements-ocr.txt
+python scripts/read_long_image.py examples/lakeside.png --mode table -o output/reading
 ```
 
-### Python API
+阅读命令输出 JSON 索引。使用本地 RapidOCR 运行上例后，打开 `output/reading/draft.txt` 就能看到按制表符分列的行程表。
 
-```python
-from smart_split_long_image import smart_split_long_image, slices_to_pdf
+| 时间 | 地点 | 活动 |
+| --- | --- | --- |
+| 09:00 | 北岸码头 | 集合出发 |
+| 10:30 | 芦苇栈道 | 观察水鸟 |
+| 12:00 | 湖畔草坪 | 野餐休息 |
+| 15:30 | 西侧观景台 | 拍照返程 |
 
-paths = smart_split_long_image("长图.jpg", out_dir="slices", ratio=1.5, tolerance=12)
-# 返回切片路径列表；比例正常时返回 [原图路径]
+### 选择阅读方式
 
-slices_to_pdf(paths, "长图-切片.pdf")
-```
+| 阅读方式 | 适用情况 |
+| --- | --- |
+| `--mode auto`（默认） | 根据连续内容区和分隔线选择文字、表格或视觉阅读 |
+| `--mode text` | 优先提取文章、通知或说明书的文字 |
+| `--mode table` | 提取表格，并提供覆盖整张图的核验材料 |
+| `--mode visual` | 直接看插图、排版或聊天气泡，跳过 OCR |
 
-### 作为 Skill 使用
+- **有 OCR 结果时**，打开 `draft.txt` 查看草稿，按 `lines.json` 中的坐标和 `check_*.png` 局部原图核对。合并单元格、无边框表格、金额、日期、代码都可能读错。
+- **没有 OCR 时**，查看索引里的 `slices` 和 `reason`。未安装引擎、识别失败、未读出文字或原图超过 4000 万像素时，脚本会提供原图或切片。
+- **保存位置**由 `-o` 指定，阅读命令只接受新目录。再次运行时请换一个目录名。省略后使用独立临时目录，路径见 `directory`。处理敏感资料时，记得清理本次产生的中间文件。
 
-把本目录整个放到 `~/.workbuddy/skills/long-image-split/`（或你使用的 Agent 的 skills 目录），`SKILL.md` 里的描述会触发「长图切分 / 长截图切开 / 长图切片」等任务。
+## 切片与分页
 
-## 它是怎么切的
+切片器优先在连续空白带的中间切开。找不到合适空白时，相邻两张最多重叠 80 像素，方便核对跨页文字。读取表格时按 `overlap_top` 去重，以免重复统计。
 
-1. `target_h = int(宽 × ratio)`，`overlap = min(80, target_h // 5)`。
-2. 从 `y + target_h` 向上回溯最多 40% 片高，找第一条「整行最亮-最暗 ≤ tolerance」的空白行，在那里切 → 相邻片不重叠。
-3. 找不到空白行 → 在 `y + target_h` 硬切，下一片起点回退 `overlap` 像素 → 相邻片有 0～80 像素重复。
-4. 最后一片不足一片高时直接取到底。
+| 目标 | 在切片命令中使用 |
+| --- | --- |
+| 尽量沿段落间的大空白切开 | `--cut-policy widest` |
+| 让切片高度接近 | `--cut-policy mid` |
+| 读小字密表格 | `--ratio 1.2 --format png` |
+| 为较短的图片尝试分页 | `--force` |
+| 导出多页 PDF | `--pdf output/pages.pdf` |
+| 核对标题、卡片或表格边界 | [查看候选切口与核验流程](references/visual-cut-selection.md) |
 
-## 测试
+默认高宽比不超过 2.2 时返回原图，如指定 PDF 则导出单页。只支持纵向切分。PDF 由图片组成，不含可搜索的文字层。
+
+## 开发与许可
 
 ```bash
-python tests/test_smoke.py -v
+python -m unittest discover -s tests -v
 ```
 
-共 5 个用例：比例正常不切 / 空白行切分且逐行不丢 / 硬切保留 30px 重叠 / CLI + 多页 PDF 页数 / 非法参数报错。只用标准库 `unittest` + Pillow，不依赖网络和本机路径。
+测试使用合成图、仓库示例和模拟 OCR 结果，基础测试无需安装 OCR。提交问题时请使用脱敏素材。
 
-## 已知限制
-
-- 判定空白行基于「整行像素几乎同色」，带底纹或水印的截图空白行不够纯，建议把 `tolerance` 调大到 16~24
-- 只做竖向单列切分，不做横向拼接、不做 OCR
-- 极大图（超过约 1.79 亿像素）会撞 Pillow 默认的像素上限，需自行调大 `Image.MAX_IMAGE_PIXELS`
-- `--pdf` 要求所有切片等宽（本脚本的切片天然等宽）
-
-## 许可证
-
-[MIT](LICENSE) © 2026 ccches
+[使用手册](docs/usage.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE) © 2026 ccches
