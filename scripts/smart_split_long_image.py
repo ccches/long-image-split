@@ -21,6 +21,12 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
+import math
+from pathlib import Path
+import shutil
+import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
@@ -32,7 +38,7 @@ import warnings
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-__version__ = "0.3.0"
+__version__ = "1.0.0"
 
 # 宽高比不超过这个值就不切（可通过 aspect_limit / --force 覆盖）
 DEFAULT_ASPECT_LIMIT = 2.2
@@ -52,9 +58,10 @@ OVERLAP_CAP = 80
 DEFAULT_JPEG_QUALITY = 92
 # 默认允许的最大像素数（5 亿像素，适配超长高分图；传 0 表示不限制）
 DEFAULT_MAX_PIXELS = 500_000_000
+PDF_BATCH_PIXELS = 16_000_000
 # 窗口内多条候选空白带时的选择策略
 # default：原有行为，取窗口内最靠下的一条；widest：取最宽的一条；mid：取中点最接近目标片高的一条
-CUT_POLICIES = ("default", "widest", "mid")
+CUT_POLICIES = ("default", "widest", "mid", "smart")
 DEFAULT_CUT_POLICY = "default"
 # 切缝核验图 / 候选接触表：切口上下各取多少像素放大
 SEAM_PREVIEW_SPAN = 70
@@ -117,6 +124,69 @@ class SplitResult:
         }
 
 
+def _path_key(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _preflight(inputs, outputs, overwrite=False, stale=()):
+    """在写入前统一检查路径、目录、软链接和同一文件的不同名字。"""
+    seen = set()
+    ids = set()
+    destinations = set()
+    for kind, paths in (("input", inputs), ("output", outputs), ("clean", stale)):
+        for path in paths:
+            key = _path_key(path)
+            exists = os.path.lexists(path)
+            identity = None
+            if exists:
+                st = os.stat(path)
+                if st.st_ino:
+                    identity = (st.st_dev, st.st_ino)
+            if kind != "input":
+                if key in seen or (identity and identity in ids):
+                    raise ValueError(f"输入、输出或清理路径冲突：{path}")
+                if exists and (os.path.islink(path) or not os.path.isfile(path)):
+                    raise ValueError(f"拒绝改写链接或非普通文件：{path}")
+                if kind == "output":
+                    if exists and not overwrite:
+                        raise FileExistsError(f"输出已存在，请换路径或显式指定 --overwrite：{path}")
+                    destinations.add(key)
+            seen.add(key)
+            if identity:
+                ids.add(identity)
+    parents = {parent for dest in destinations for parent in Path(dest).parents}
+    for parent in parents:
+        if str(parent) in destinations or (parent.exists() and not parent.is_dir()):
+            raise ValueError(f"输出目录与文件冲突：{parent}")
+
+
+@contextmanager
+def _staged(path, overwrite):
+    """先写入同目录临时文件。默认以独占方式发布，避免并行运行覆盖文件。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, suffix=Path(path).suffix)
+    os.close(fd)
+    try:
+        yield tmp
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise
+            except OSError:  # 不支持硬链接的文件系统
+                with open(tmp, "rb") as src, open(path, "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+_PIXEL_LOCK = threading.RLock()
+
+
 @contextmanager
 def _pillow_pixel_limit(max_pixels: Optional[int]) -> Iterator[None]:
     """临时调整 Pillow 的像素上限，退出后恢复原状。"""
@@ -126,24 +196,26 @@ def _pillow_pixel_limit(max_pixels: Optional[int]) -> Iterator[None]:
     if max_pixels < 0:
         raise ValueError("max_pixels 不能为负数（传 0 表示不限制）")
 
-    old_limit = Image.MAX_IMAGE_PIXELS
-    try:
-        Image.MAX_IMAGE_PIXELS = None if max_pixels == 0 else max_pixels
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-            yield
-    finally:
-        Image.MAX_IMAGE_PIXELS = old_limit
+    with _PIXEL_LOCK:
+        old_limit = Image.MAX_IMAGE_PIXELS
+        try:
+            Image.MAX_IMAGE_PIXELS = max_pixels or None
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                yield
+        finally:
+            Image.MAX_IMAGE_PIXELS = old_limit
 
 
-def _open_oriented(img_path: str) -> Image.Image:
+def _open_oriented(img_path: str, max_pixels=DEFAULT_MAX_PIXELS) -> Image.Image:
     """打开图片并按 EXIF 方向自动摆正，返回一个可独立关闭的 Image。"""
     raw = Image.open(img_path)
     try:
-        oriented = ImageOps.exif_transpose(raw)
-        if oriented is not raw:
-            raw.close()
-            return oriented
+        if max_pixels and raw.width * raw.height > max_pixels:
+            raise Image.DecompressionBombError(f"{raw.width} × {raw.height} 超过 {max_pixels} 像素")
+        raw.load()
+        if raw.getexif().get(274, 1) != 1:
+            ImageOps.exif_transpose(raw, in_place=True)
         return raw
     except Exception:
         raw.close()
@@ -201,6 +273,20 @@ def _prepare_gray(img: Image.Image, margin_ratio: float) -> Tuple[bytes, int]:
         gray_img.close()
 
 
+def _scan_bands(img, margin, tolerance, min_height):
+    """分条扫描。只保留少量灰度行，跨条带的空白行连续计数。"""
+    step = max(1, 2_000_000 // img.width)
+
+    def rows():
+        for start in range(0, img.height, step):
+            with img.crop((0, start, img.width, min(img.height, start + step))) as part:
+                data, width = _prepare_gray(part, margin)
+            for i in range(0, len(data), width):
+                yield data[i:i + width]
+
+    return _bands_from_rows(rows(), tolerance, min_height)
+
+
 def _collect_blank_bands(
     gray: bytes,
     inner_w: int,
@@ -209,6 +295,11 @@ def _collect_blank_bands(
     min_blank_height: int,
 ) -> List[BlankBand]:
     """一次扫描整张图，按“连续行的整体亮度极差 ≤ tolerance”划分并保留足够高的空白带。"""
+    return _bands_from_rows((gray[i:i + inner_w] for i in range(0, h * inner_w, inner_w)),
+                            tolerance, min_blank_height)
+
+
+def _bands_from_rows(rows, tolerance, min_blank_height):
     bands: List[BlankBand] = []
     cur_top: Optional[int] = None
     cur_bottom = 0
@@ -226,9 +317,7 @@ def _collect_blank_bands(
                 )
             )
 
-    for row_y in range(h):
-        start = row_y * inner_w
-        row = gray[start : start + inner_w]
+    for row_y, row in enumerate(rows):
         lo = min(row)
         hi = max(row)
         if (hi - lo) > tolerance:
@@ -280,9 +369,17 @@ def _candidates_in_window(
     win_top = max(0, lo - ext)
     win_bottom = min(h - 1, hi + ext)
     result: List[BlankBand] = []
-    for b in bands:
-        if not (b.y_bottom >= lo and b.y_top <= hi):
-            continue
+    left, right = 0, len(bands)
+    while left < right:
+        middle = (left + right) // 2
+        if bands[middle].y_bottom < lo:
+            left = middle + 1
+        else:
+            right = middle
+    for i in range(left, len(bands)):
+        b = bands[i]
+        if b.y_top > hi:
+            break
         eff_top = max(b.y_top, win_top)
         eff_bottom = min(b.y_bottom, win_bottom)
         if eff_bottom < eff_top:
@@ -320,6 +417,125 @@ def _choose_candidate(
     raise ValueError(f"未知 cut_policy：{policy}")
 
 
+def _grid_gap(img, lo, hi, clear):
+    """无整行留白时寻找只剩细竖线的稳定行带。仍按硬切处理以保留核验重叠。"""
+    width = min(768, img.width)
+    span = hi - lo
+    if span < 8 or width < 40:
+        return None
+    with img.resize((width, span), Image.Resampling.BOX, box=(0, lo, img.width, hi)) as strip:
+        with _flatten_to_rgb(strip) as rgb:
+            gray = rgb.convert("L")
+    hist = gray.histogram()
+    bg = max(range(256), key=hist.__getitem__)
+    if hist[bg] < width * span * .45:
+        return None
+    mask = gray.point([int(abs(i - bg) > 14) for i in range(256)]).tobytes()
+    prev, start, chosen = None, 0, None
+    for y in range(span + 1):
+        row = mask[y * width:(y + 1) * width]
+        if row == prev:
+            continue
+        if prev and y - start >= 5 and prev.count(1) <= width * .12:
+            strokes = re.findall(b"\x01+", prev)
+            if 3 <= len(strokes) <= 24 and max(map(len, strokes)) <= max(3, width * .018):
+                mid = lo + (start + y) // 2
+                if clear(mid):
+                    chosen = mid
+        prev, start = row, y
+    return chosen
+
+
+def _cut_features(img, bands, target_h, boxes):
+    """给卡片内部空白、疑似标题下方空白打分。文字框以原图坐标为准。"""
+    blocked = []
+    for box in boxes or []:
+        if not isinstance(box, dict) or any(type(box.get(k)) is not int for k in ("top", "bottom")):
+            raise ValueError("boxes 必须包含整数 top、bottom")
+        if not 0 <= box["top"] < box["bottom"] <= img.height:
+            raise ValueError("文字框超出原图范围")
+        blocked.append((box["top"], box["bottom"]))
+    blocked.sort()
+    starts, ends = [], []
+    for top, bottom in blocked:
+        if ends and top < ends[-1]:
+            ends[-1] = max(ends[-1], bottom)
+        else:
+            starts.append(top)
+            ends.append(bottom)
+    costs = {}
+    for i, band in enumerate(bands):
+        y = min(img.height - 1, band.center)
+        with img.crop((0, y, img.width, y + 1)) as strip:
+            with _flatten_to_rgb(strip) as rgb:
+                center = rgb.getpixel((img.width // 2, 0))
+                edges = [rgb.getpixel((x, 0)) for x in (0, img.width - 1)]
+        cost = 0.0
+        if all(max(abs(a - b) for a, b in zip(edge, center)) > 14 for edge in edges):
+            cost += 1.6
+        if i:
+            last = bands[i - 1]
+            # 大间隔后的单行标题尽量留给下一页。
+            if (last.height > band.height * 1.6 and
+                    0 < band.y_top - last.y_bottom < target_h * 0.08):
+                cost += 0.85
+        costs[band.y_top] = cost
+    tops = [b.y_top for b in bands]
+
+    def penalty(candidate):
+        key = tops[bisect_right(tops, candidate.y_top) - 1]
+        return costs[key]
+
+    def clear(y):
+        pos = bisect_left(starts, y) - 1
+        return pos < 0 or y >= ends[pos]
+
+    return penalty, clear, lambda lo, hi: _grid_gap(img, lo, hi, clear)
+
+
+def _smart_path(bands, start, h, target_h, limit, min_blank, overlap, features):
+    """按页做有界动态规划。合并相同起点，每层只保留得分最好的 32 条路径。"""
+    penalty, clear, grid_gap = features or (lambda c: 0, lambda y: True, lambda lo, hi: None)
+    frontier = {start: (0., None)}
+    best = math.inf
+    final = None
+    while frontier:
+        following = {}
+        for y, (score, chain) in frontier.items():
+            if score >= best:
+                continue
+            if h - y <= limit:
+                size = (h - y) / target_h
+                total = score + max(0., .57 - size) * 4 + abs(1 - size) * .3
+                if total < best:
+                    best, final = total, (chain, (y, h, "eof"))
+                continue
+            options = []
+            for band in _candidates_in_window(bands, y, target_h, h, min_blank):
+                if not clear(band.center):
+                    continue
+                distance = abs(1 - (band.center - y) / target_h)
+                gap = min(1., band.height / max(min_blank * 2, target_h * .09))
+                cost = 1 + .95 * distance + 1.35 * (1 - gap) + penalty(band)
+                options.append((cost, band.center, band.center, "blank"))
+            if not options:
+                # 无留白时尽量避开 OCR 框。找不到安全切口仍保留重叠。
+                lo, hi = y + int(.7 * target_h), y + target_h
+                cut = grid_gap(lo, hi)
+                if cut is None:
+                    cut = next((trial for trial in range(hi, lo, -1) if clear(trial)), hi)
+                options.append((7., cut - overlap, cut, "hard"))
+            for cost, nxt, cut, kind in options:
+                if score + cost < following.get(nxt, (math.inf,))[0]:
+                    following[nxt] = (score + cost, (chain, (y, cut, kind)))
+        frontier = dict(sorted(following.items(), key=lambda item: item[1][0])[:32])
+    path = []
+    while final:
+        final, step = final
+        path.append(step)
+    return reversed(path)
+
+
 def _plan_slices(
     bands: List[BlankBand],
     h: int,
@@ -328,6 +544,7 @@ def _plan_slices(
     cut_policy: str = DEFAULT_CUT_POLICY,
     explicit_cuts: Optional[List[int]] = None,
     min_blank_height: int = DEFAULT_MIN_BLANK_HEIGHT,
+    features=None,
 ) -> List[Tuple[int, int, str, int]]:
     """规划每一张切片的 (y_start, y_end, cut_type, overlap_top)。
 
@@ -352,10 +569,20 @@ def _plan_slices(
             plan.append((y, h, "eof", prev_overlap))
             break
 
+        if not pending and cut_policy == "smart":
+            for start, end, kind in _smart_path(bands, y, h, target_h, merge_limit,
+                                               min_blank_height, overlap, features):
+                plan.append((start, end, kind, prev_overlap))
+                prev_overlap = overlap if kind == "hard" else 0
+            break
         candidates = _candidates_in_window(bands, y, target_h, h, min_blank_height)
 
         if pending:
             requested = pending[0]
+            if type(requested) is not int or not y < requested < h:
+                raise ValueError(f"切点必须是递增的有效整数坐标：{requested}")
+            if features and not features[1](requested):
+                raise ValueError(f"指定切点 y={requested} 穿过文字框")
             matched = next((b for b in candidates if b.y_top <= requested <= b.y_bottom), None)
             if matched is None:
                 options = ", ".join(f"{b.center}(y={b.y_top}..{b.y_bottom})" for b in candidates) or "无"
@@ -416,7 +643,8 @@ def _paste_crop_with_margin(
     if src_bottom > src_top:
         piece = source_rgb.crop((0, src_top, min(cell_w, w), src_bottom))
         try:
-            cell.paste(piece, (0, src_top - crop_top))
+            with _flatten_to_rgb(piece) as rgb:
+                cell.paste(rgb, (0, src_top - crop_top))
         finally:
             piece.close()
     return cell
@@ -490,6 +718,9 @@ def build_cut_plan(
     cut_policy: str = DEFAULT_CUT_POLICY,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
     prefix_cuts: Optional[List[int]] = None,
+    overwrite: bool = False,
+    boxes=None,
+    protected_inputs=(),
 ) -> Dict[str, Any]:
     """只生成切点候选计划，不实际切片。
 
@@ -498,7 +729,7 @@ def build_cut_plan(
     plan_path 同目录写出每个窗口的候选接触表 `<stem>_w<seam>.png`。
     返回计划字典（可 JSON 序列化）。
     """
-    if ratio <= 0:
+    if not all(map(math.isfinite, (ratio, tail_merge_ratio, aspect_limit))) or ratio <= 0:
         raise ValueError("ratio 必须大于 0")
     if tolerance < 0:
         raise ValueError("tolerance 不能为负数")
@@ -514,15 +745,15 @@ def build_cut_plan(
 
     def write_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
         if plan_path:
-            parent = os.path.dirname(os.path.abspath(plan_path))
-            os.makedirs(parent, exist_ok=True)
-            with open(plan_path, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(plan, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
+            _preflight([img_path, *protected_inputs], [plan_path], overwrite)
+            with _staged(plan_path, overwrite) as tmp:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(plan, fh, ensure_ascii=False, indent=2)
+                    fh.write("\n")
         return plan
 
     with _pillow_pixel_limit(max_pixels):
-        img = _open_oriented(img_path)
+        img = _open_oriented(img_path, max_pixels)
         try:
             w, h = img.size
             if aspect_limit > 0 and (h / w) <= aspect_limit:
@@ -542,9 +773,9 @@ def build_cut_plan(
                     }
                 )
 
-            gray, inner_w = _prepare_gray(img, margin_ratio)
-            bands = _collect_blank_bands(gray, inner_w, h, tolerance, min_blank_height)
+            bands = _scan_bands(img, margin_ratio, tolerance, min_blank_height)
             target_h = max(1, int(w * ratio))
+            features = _cut_features(img, bands, target_h, boxes) if cut_policy == "smart" else None
             full_plan = _plan_slices(
                 bands=bands,
                 h=h,
@@ -553,9 +784,15 @@ def build_cut_plan(
                 cut_policy=cut_policy,
                 explicit_cuts=prefix or None,
                 min_blank_height=min_blank_height,
+                features=features,
             )
             prefix_count = len(prefix)
-            source_rgb = _flatten_to_rgb(img)
+            if plan_path:
+                sheets = [f"{os.path.splitext(plan_path)[0]}_w{i}.png"
+                          for i, step in enumerate(full_plan, 1)
+                          if step[2] == "blank" and i > prefix_count]
+                _preflight([img_path, *protected_inputs], [plan_path, *sheets], overwrite)
+            source_rgb = img
 
             try:
                 windows: List[Dict[str, Any]] = []
@@ -566,6 +803,8 @@ def build_cut_plan(
                     lo = y_start + int(target_h * 0.6)
                     hi = min(h - 1, y_start + target_h)
                     cands = _candidates_in_window(bands, y_start, target_h, h, min_blank_height)
+                    if features:
+                        cands = [c for c in cands if features[1](c.center)]
                     chosen: Optional[BlankBand] = None
                     if cut_type == "blank":
                         chosen = next((b for b in cands if b.center == y_end), None)
@@ -599,9 +838,9 @@ def build_cut_plan(
                     elif plan_path:
                         base = os.path.splitext(plan_path)[0]
                         sheet_path = f"{base}_w{seam}.png"
-                        window["contact_sheet"] = _render_candidate_sheet(
-                            source_rgb, window, sheet_path
-                        )
+                        with _staged(sheet_path, overwrite) as tmp:
+                            _render_candidate_sheet(source_rgb, window, tmp)
+                        window["contact_sheet"] = sheet_path
                     windows.append(window)
             finally:
                 source_rgb.close()
@@ -726,6 +965,8 @@ def render_seam_preview(
     result: SplitResult,
     out_path: str,
     span: int = SEAM_PREVIEW_SPAN,
+    overwrite: bool = False,
+    max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
 ) -> str:
     """导出切缝核验图：每条切缝上下各 span 像素放大，红线标切口（硬切重叠区另用蓝线标下片起点）。"""
     if len(result.slices) < 2:
@@ -737,12 +978,9 @@ def render_seam_preview(
     gap = SHEET_GAP
     font = _load_draw_font(22)
 
-    with _pillow_pixel_limit(DEFAULT_MAX_PIXELS):
-        img = _open_oriented(result.source)
-        try:
-            source_rgb = _flatten_to_rgb(img)
-        finally:
-            img.close()
+    _preflight([result.source, *result.paths], [out_path], overwrite)
+    with _pillow_pixel_limit(max_pixels):
+        source_rgb = _open_oriented(result.source, max_pixels)
 
     try:
         w = source_rgb.width
@@ -755,7 +993,7 @@ def render_seam_preview(
             above_end = above.y_end
             below_start = below.y_start
             if overlap > 0:
-                crop_top = above_end - span
+                crop_top = below_start - span
                 crop_h = span * 2 + overlap
                 label = (
                     f"HARD SEAM {i + 1}  above_end={above_end}  below_start={below_start}  "
@@ -772,6 +1010,8 @@ def render_seam_preview(
         sheet_h = gap
         for _, crop_h, *_ in cells:
             sheet_h += label_h + crop_h + gap
+        if max_pixels and w * sheet_h > max_pixels:
+            raise ValueError("预览图超过像素预算，请省略 --seam-preview")
         canvas = Image.new("RGB", (w, sheet_h), (243, 243, 243))
         draw = ImageDraw.Draw(canvas)
         y0 = gap
@@ -792,22 +1032,27 @@ def render_seam_preview(
 
         parent = os.path.dirname(os.path.abspath(out_path))
         os.makedirs(parent, exist_ok=True)
-        canvas.save(out_path)
+        with _staged(out_path, overwrite) as tmp:
+            canvas.save(tmp, format="PNG")
         canvas.close()
     finally:
         source_rgb.close()
     return out_path
 
 
-def _clean_old_slices(out_dir: str) -> None:
-    """清理输出目录下旧的 slice_*.png / slice_*.jpg 文件。"""
-    if not os.path.isdir(out_dir):
-        return
-    for name in os.listdir(out_dir):
-        if _SLICE_FILE_RE.match(name):
-            full = os.path.join(out_dir, name)
-            if os.path.isfile(full):
-                os.remove(full)
+def _validate_destinations(inputs, paths, extras, overwrite, clean, out_dir, preview):
+    if preview and len(paths) < 2:
+        raise ValueError("切片不足 2 张，没有切缝可预览")
+    stale = []
+    if clean and os.path.isdir(out_dir):
+        current = {os.path.normcase(os.path.abspath(path)) for path in paths}
+        for name in os.listdir(out_dir):
+            path = os.path.join(out_dir, name)
+            if (_SLICE_FILE_RE.fullmatch(name) and os.path.isfile(path)
+                    and os.path.normcase(os.path.abspath(path)) not in current):
+                stale.append(path)
+    _preflight(inputs, [*paths, *extras], overwrite, stale)
+    return stale
 
 
 def smart_split_with_info(
@@ -826,6 +1071,11 @@ def smart_split_with_info(
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
     cut_policy: str = DEFAULT_CUT_POLICY,
     explicit_cuts: Optional[List[int]] = None,
+    overwrite: bool = False,
+    boxes=None,
+    protected_inputs=(),
+    extra_outputs=(),
+    preview_requested=False,
 ) -> SplitResult:
     """把长图按“优先连续空白带中点、其次硬切留重叠”的策略切片，并返回结构化元数据。
 
@@ -842,7 +1092,9 @@ def smart_split_with_info(
     margin_ratio     : 空白行判定时忽略左右各占宽度的比例，默认 0.03（范围 [0, 0.45)）。
     tail_merge_ratio : 末尾残片小于目标片高该比例时并入上一片，默认 0.2（0 表示禁用）。
     quality          : 保存为 jpg 时的压缩质量（1-100），默认 92。
-    clean            : 为 True 时先清理 out_dir 中旧的 slice_*.png/jpg。
+    clean            : 成功输出后清理不再需要的旧切片。
+    overwrite        : 允许覆盖已有输出，始终保护输入。
+    boxes            : smart 策略可参考的原图文字框列表。
     max_pixels       : Pillow 像素上限；默认 5 亿，传 0 表示不限制，传 None 保持全局设置。
     cut_policy       : 窗口内有多条候选空白带时的选择策略："default"（最靠下，原有行为）/
                        "widest"（最宽）/ "mid"（中点最接近目标片高），默认 "default"。
@@ -853,7 +1105,7 @@ def smart_split_with_info(
     ----
     SplitResult 对象，包含原图尺寸、是否切分以及每张切片的路径与切点元数据。
     """
-    if ratio <= 0:
+    if not all(map(math.isfinite, (ratio, tail_merge_ratio, aspect_limit))) or ratio <= 0:
         raise ValueError("ratio 必须大于 0")
     if tolerance < 0:
         raise ValueError("tolerance 不能为负数")
@@ -878,12 +1130,16 @@ def smart_split_with_info(
         raise ValueError("fmt 只支持 png / jpg")
 
     with _pillow_pixel_limit(max_pixels):
-        img = _open_oriented(img_path)
+        img = _open_oriented(img_path, max_pixels)
         try:
             w, h = img.size
 
             # 宽高比正常则无需切图
             if aspect_limit > 0 and (h / w) <= aspect_limit:
+                if explicit_cuts:
+                    raise ValueError("原图比例无需切分，使用 --cuts 时请同时指定 --force")
+                _validate_destinations([img_path, *protected_inputs], [], extra_outputs,
+                                       overwrite, False, out_dir, preview_requested)
                 if not quiet:
                     print("图片比例正常，无需切分")
                 return SplitResult(
@@ -906,8 +1162,7 @@ def smart_split_with_info(
                     cut_policy=cut_policy,
                 )
 
-            gray, inner_w = _prepare_gray(img, margin_ratio)
-            bands = _collect_blank_bands(gray, inner_w, h, tolerance, min_blank_height)
+            bands = _scan_bands(img, margin_ratio, tolerance, min_blank_height)
             target_h = max(1, int(w * ratio))
             plan = _plan_slices(
                 bands=bands,
@@ -917,29 +1172,27 @@ def smart_split_with_info(
                 cut_policy=cut_policy,
                 explicit_cuts=explicit_cuts,
                 min_blank_height=min_blank_height,
+                features=_cut_features(img, bands, target_h, boxes) if cut_policy == "smart" else None,
             )
 
-            os.makedirs(out_dir, exist_ok=True)
-            if clean:
-                _clean_old_slices(out_dir)
-
             digits = max(2, len(str(len(plan))))
+            paths = [os.path.join(out_dir, f"slice_{idx:0{digits}d}.{fmt}")
+                     for idx in range(1, len(plan) + 1)]
+            stale = _validate_destinations([img_path, *protected_inputs], paths, extra_outputs,
+                                           overwrite, clean, out_dir, preview_requested)
             slice_infos: List[SliceInfo] = []
 
             for idx, (y_start, y_end, cut_type, overlap_top) in enumerate(plan, start=1):
-                out_path = os.path.join(out_dir, f"slice_{idx:0{digits}d}.{fmt}")
-                part = img.crop((0, y_start, w, y_end))
-                try:
+                out_path = paths[idx - 1]
+                with img.crop((0, y_start, w, y_end)) as part, _staged(out_path, overwrite) as tmp:
                     if fmt == "jpg":
-                        rgb_part = _flatten_to_rgb(part)
-                        try:
-                            rgb_part.save(out_path, format="JPEG", quality=quality, subsampling=0)
-                        finally:
-                            rgb_part.close()
+                        with _flatten_to_rgb(part) as rgb_part:
+                            rgb_part.save(tmp, format="JPEG", quality=quality, subsampling=0)
+                    elif part.mode in ("CMYK", "YCbCr", "F", "PA"):
+                        with part.convert("RGB") as rgb_part:
+                            rgb_part.save(tmp)
                     else:
-                        part.save(out_path)
-                finally:
-                    part.close()
+                        part.save(tmp)
 
                 slice_infos.append(
                     SliceInfo(
@@ -954,6 +1207,8 @@ def smart_split_with_info(
                     )
                 )
 
+            for old in stale:
+                os.unlink(old)
             result = SplitResult(
                 source=img_path,
                 width=w,
@@ -987,6 +1242,8 @@ def smart_split_long_image(
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
     cut_policy: str = DEFAULT_CUT_POLICY,
     explicit_cuts: Optional[List[int]] = None,
+    overwrite: bool = False,
+    boxes=None,
 ) -> List[str]:
     """把长图按“优先连续空白带中点、其次硬切留重叠”的策略切片。
 
@@ -1009,6 +1266,8 @@ def smart_split_long_image(
         max_pixels=max_pixels,
         cut_policy=cut_policy,
         explicit_cuts=explicit_cuts,
+        overwrite=overwrite,
+        boxes=boxes,
     )
     return result.paths
 
@@ -1018,6 +1277,7 @@ def slices_to_pdf(
     pdf_path: str,
     page_width_pt: float = 595.0,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+    overwrite: bool = False,
 ) -> str:
     """把若干张同宽切片拼成一个多页 PDF：一片一页，无白边，页宽固定、页高等比。
 
@@ -1025,19 +1285,19 @@ def slices_to_pdf(
     """
     if not slice_paths:
         raise ValueError("slice_paths 不能为空")
-    if page_width_pt <= 0:
+    if not math.isfinite(page_width_pt) or page_width_pt <= 0:
         raise ValueError("page_width_pt 必须大于 0")
 
+    _preflight(slice_paths, [pdf_path], overwrite)
     images: List[Image.Image] = []
-    with _pillow_pixel_limit(max_pixels):
+    with _pillow_pixel_limit(max_pixels), _staged(pdf_path, overwrite) as tmp:
         try:
             width_px: Optional[int] = None
-            for p in slice_paths:
-                opened = _open_oriented(p)
-                try:
+            pixels = 0
+            append = False
+            for index, p in enumerate(slice_paths):
+                with _open_oriented(p, max_pixels) as opened:
                     rgb = _flatten_to_rgb(opened)
-                finally:
-                    opened.close()
 
                 if width_px is None:
                     width_px = rgb.width
@@ -1045,19 +1305,15 @@ def slices_to_pdf(
                     rgb.close()
                     raise ValueError("所有切片必须等宽，才能用同一个分辨率导出 PDF")
                 images.append(rgb)
-
-            assert width_px is not None
-            # Pillow 的 PDF 导出按 dpi 把像素换算成点：页宽(pt) = 宽(px) / dpi * 72
-            dpi = width_px * 72.0 / page_width_pt
-            parent = os.path.dirname(os.path.abspath(pdf_path))
-            os.makedirs(parent, exist_ok=True)
-            images[0].save(
-                pdf_path,
-                "PDF",
-                save_all=True,
-                append_images=images[1:],
-                resolution=dpi,
-            )
+                pixels += rgb.width * rgb.height
+                if pixels >= PDF_BATCH_PIXELS or index == len(slice_paths) - 1:
+                    images[0].save(tmp, "PDF", save_all=True, append=append, title=Path(pdf_path).stem,
+                                   append_images=images[1:], resolution=width_px * 72.0 / page_width_pt)
+                    for page in images:
+                        page.close()
+                    images.clear()
+                    pixels = 0
+                    append = True
             return pdf_path
         finally:
             for im in images:
@@ -1067,6 +1323,7 @@ def slices_to_pdf(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="smart_split_long_image",
+        allow_abbrev=False,
         description="把竖长图按空白带切成多张可读切片（可选再拼成多页 PDF）",
     )
     p.add_argument("input", help="输入的长图路径")
@@ -1128,7 +1385,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--clean",
         action="store_true",
-        help="写入前清理输出目录中旧的 slice_*.png / slice_*.jpg",
+        help="切片成功后清理多余的旧切片，不授权覆盖",
     )
     p.add_argument(
         "--max-pixels",
@@ -1142,7 +1399,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CUT_POLICY,
         help=(
             "窗口内多条候选空白带的选择策略：default 最靠下（原有行为）/ widest 最宽 / "
-            f"mid 最接近目标片高（默认 {DEFAULT_CUT_POLICY}）"
+            f"mid 最接近目标片高 / smart 多页评分（默认 {DEFAULT_CUT_POLICY}）"
         ),
     )
     p.add_argument(
@@ -1176,6 +1433,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="切片后导出切缝核验图（每条切缝上下各 70px 放大，红线标切口）",
     )
     p.add_argument("--pdf", default=None, metavar="PDF", help="可选：把所有切片再拼成一个多页 PDF")
+    p.add_argument("--overwrite", action="store_true", help="允许覆盖已有输出，输入始终受保护")
+    p.add_argument("--boxes", help="smart 策略使用的原图文字框 lines.json")
     p.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出切片路径与切点元数据")
     p.add_argument("-q", "--quiet", action="store_true", help="不打印进度")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1189,10 +1448,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--plan 与 --cuts 不能同时使用（先 --plan 生成计划，挑选后再 --cuts 切片）")
     if args.plan_after and not args.plan:
         parser.error("--plan-after 只能与 --plan 一起使用")
+    if args.plan and (args.pdf or args.seam_preview or args.clean):
+        parser.error("--plan 只生成计划，不接受 PDF、预览或清理选项")
+    if args.boxes and args.cut_policy != "smart":
+        parser.error("--boxes 需要 --cut-policy smart")
     aspect_limit = 0.0 if args.force else args.aspect_limit
     quiet = args.quiet or args.as_json
 
     try:
+        protected = [p for p in (args.cuts, args.plan_after, args.boxes) if p and os.path.isfile(p)]
+        boxes = None
+        if args.boxes:
+            boxes = json.loads(Path(args.boxes).read_text(encoding="utf-8"))
+            if not isinstance(boxes, list):
+                raise ValueError("文字框文件应为 JSON 数组")
         if args.plan:
             prefix_cuts = load_cuts_spec(args.plan_after) if args.plan_after else None
             plan = build_cut_plan(
@@ -1207,6 +1476,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cut_policy=args.cut_policy,
                 max_pixels=args.max_pixels,
                 prefix_cuts=prefix_cuts,
+                overwrite=args.overwrite,
+                protected_inputs=protected,
+                boxes=boxes,
             )
             if args.as_json:
                 print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -1237,15 +1509,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_pixels=args.max_pixels,
             cut_policy=args.cut_policy,
             explicit_cuts=explicit_cuts,
+            overwrite=args.overwrite,
+            boxes=boxes,
+            protected_inputs=protected,
+            extra_outputs=[p for p in (args.pdf, args.seam_preview) if p],
+            preview_requested=bool(args.seam_preview),
         )
         pdf_out: Optional[str] = None
         if args.pdf:
-            pdf_out = slices_to_pdf(result.paths, args.pdf, max_pixels=args.max_pixels)
+            pdf_out = slices_to_pdf(result.paths, args.pdf, max_pixels=args.max_pixels, overwrite=args.overwrite)
             if not quiet:
                 print(f"已导出 PDF：{pdf_out}（{len(result.slices)} 页）")
         preview_out: Optional[str] = None
         if args.seam_preview:
-            preview_out = render_seam_preview(result, args.seam_preview)
+            preview_out = render_seam_preview(result, args.seam_preview, overwrite=args.overwrite,
+                                              max_pixels=args.max_pixels)
             if not quiet:
                 print(f"已导出切缝核验图：{preview_out}")
 
@@ -1261,11 +1539,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Image.DecompressionBombError as exc:
         print(f"出错：图片像素超过安全上限（{exc}）。如确认为可信长图，可加 --max-pixels 0 重试。", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, OverflowError) as exc:
         print(f"出错：{exc}", file=sys.stderr)
         return 1
     return 0
 
 
+def _configure_output():
+    """Windows 的管道默认可能采用本地代码页。保留用户显式指定的编码。"""
+    if os.name == "nt" and not os.getenv("PYTHONIOENCODING"):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+
+
 if __name__ == "__main__":
+    _configure_output()
     raise SystemExit(main())

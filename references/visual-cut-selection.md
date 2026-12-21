@@ -5,7 +5,7 @@
 ## 1. 列出候选
 
 ```bash
-python "<脚本>" "<原图>" --plan "<工作目录>/plan.json" --cut-policy widest
+python "<脚本>" "<原图>" --plan "<工作目录>/plan.json" --cut-policy smart
 ```
 
 只生成计划与接触表。按 `windows` 中的 `seam` 顺序打开 `contact_sheet`，每格标有候选编号、绝对 y、空白带上下界和高度。两侧红线是切点，上下各约 70px。`[SUGGESTED]` 是几何建议。若提示无需切分，按用户需求决定是否加 `--force`。
@@ -18,7 +18,7 @@ python "<脚本>" "<原图>" --plan "<工作目录>/plan.json" --cut-policy wide
 - `auto_hard_cut=true` 表示没有合格的留白。不要把 `auto_cut_y` 填入手选数组。现有脚本只接受连续的空白切点前缀，遇到硬切可调片高重新规划，或只提交此前的选择，让剩余切口自动生成。
 
 ```bash
-python "<脚本>" "<原图>" --plan "<工作目录>/plan2.json" --plan-after "[993, 1884]" --cut-policy widest
+python "<脚本>" "<原图>" --plan "<工作目录>/plan2.json" --plan-after "[993, 1884]" --cut-policy smart
 ```
 
 ## 3. 切分与核验
@@ -26,7 +26,7 @@ python "<脚本>" "<原图>" --plan "<工作目录>/plan2.json" --plan-after "[9
 将实际选择写成 JSON 数组，如 `[993, 1884]`。也可复制计划，添加 `"selections": [{"seam": 1, "id": 4}]`。有 `prefix_cuts` 时从下一个编号开始，前缀自动拼回。指定 y 必须位于当前窗口候选带内，报错时刷新计划重选。
 
 ```bash
-python "<脚本>" "<原图>" -o "<新目录>" --cuts "<工作目录>/cuts.json" --cut-policy widest --seam-preview "<工作目录>/seams.png" --json
+python "<脚本>" "<原图>" -o "<新目录>" --cuts "<工作目录>/cuts.json" --cut-policy smart --seam-preview "<工作目录>/seams.png" --json
 ```
 
 需要 PDF 再加 `--pdf "<输出.pdf>"`。只剩一片时省略 `--seam-preview`。打开核验图检查每条切缝。红线是上片末尾，硬切时蓝线是下片起点，核对重叠处是否能读全。仍有拆段时据实说明。
@@ -35,6 +35,8 @@ python "<脚本>" "<原图>" -o "<新目录>" --cuts "<工作目录>/cuts.json" 
 
 | 遇到的情况 | 可试的参数 |
 | --- | --- |
+| 想减少孤立标题、卡片内切口和过短尾片 | `--cut-policy smart` 会考虑多页方案，仍需看图核对 |
+| 已有同一原图的完整 OCR 文字框 | 给每一步加 `--boxes "<lines.json>"`，配合 `smart` 避开文字。混合阅读跳过的图形区没有完整框 |
 | 尽量在大空白处切、希望片高均匀、沿用旧策略 | 分别用 `--cut-policy widest`、`mid`、`default` |
 | 小字密表格、普通文章 | 分别用 `--ratio 1.2`、`--ratio 1.5` |
 | 水印或渐变导致硬切 | `--tolerance 16` 到 `24`，复查是否把浅字当成空白 |

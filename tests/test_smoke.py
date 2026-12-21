@@ -479,6 +479,7 @@ class SmartSplitTest(unittest.TestCase):
         proc3 = subprocess.run(
             [sys.executable, SCRIPT, src, "-o", os.path.join(self.dir, "bad_out"), "--cuts", bad_cuts],
             capture_output=True,
+            encoding="utf-8",
             text=True,
         )
         self.assertEqual(proc3.returncode, 1)

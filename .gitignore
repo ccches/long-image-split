@@ -37,6 +37,9 @@ tests/_out/
 long-read-*/
 draft.txt
 lines.json
+checks.json
+messages.json
+overview.png
 check_*.png
 *_w[0-9]*.png
 seams.png

@@ -6,6 +6,20 @@
 
 ## 阅读长图
 
+首选统一入口。旧的两个命令和 Python 函数仍可直接使用。
+
+```bash
+python scripts/long_image.py examples/lakeside.png --task summarize --brief
+python scripts/long_image.py examples/lakeside.png --task transcribe -o output/text
+python scripts/long_image.py examples/lakeside.png --task table -o output/table
+python scripts/long_image.py examples/lakeside.png --task pdf -o output/only.pdf
+python scripts/long_image.py examples/lakeside.png --task split -o output/pieces --boxes output/text/lines.json
+```
+
+`summarize` 使用 `hybrid` 和 `fast`，只准备阅读材料。大块连续图形或密集内容交给 Agent 看核验图，原坐标保留在 `visual_regions`。准确全文请用 `transcribe`，它会识别整图、保留物理行并提供全幅核验。对话用 `--task chat`，逐片看图用 `--task visual`。真实处理方式以索引的 `mode` 为准。
+
+可用 `--review-level fast|standard|strict` 显式选择核验量。三档均保留疑似漏行、识别冲突、表格、关键格式和图形区。fast 保留分数低于 0.65 的文字图，standard 将阈值提高到 0.80，低分框占比超过 35% 时整图核验。strict 或显式 table 始终提供整图核验。视觉回退直接提供完整原图或全套切片。核验范围不能证明 OCR 文字准确。
+
 ```bash
 python scripts/read_long_image.py examples/lakeside.png
 python scripts/read_long_image.py examples/demo_long.png --mode visual -o output/visual
@@ -23,6 +37,13 @@ python scripts/read_long_image.py --help
 | `grids` | 候选表格在原图上的横纵边界。可能为空 |
 | `review` | 需要核对的图片及纵坐标范围。长区域可能分成多张，按坐标去重 |
 | `slices`、`reason` | 视觉模式返回的图片和选择该模式的原因，此时没有文字草稿 |
+| `index`、`requested_mode`、`review_level` | 持久化索引路径、请求模式和核验级别。`--brief` 只在标准输出中用计数代替长数组 |
+| `visual_regions`、`overview` | 混合模式交给视觉核验的原图区域、视觉切片模式的全局缩略图 |
+| `checks`、`messages` | 可选核验清单和对话 JSON。框号与表格行列号从 1 开始，时间关联到后续候选消息 |
+| `review_fraction`、`review_pixels` | 去重的纵向覆盖比例、含重叠的实际核验图像素总量 |
+| `ocr_version`、`score_calibration` | 实际引擎版本和校准方式。框内 `score` 为原始分数，`calibrated_score` 用于复核判断 |
+
+RapidOCR 1.2.3 在计算平均分时会多计一个近零值。对该版本按未去空格的识别长度 n 将分数乘以 (n+1)/n 并截到 1，其他版本沿用原始值。分数仅用于筛选。无边框表格至少需要 3 行提供列对齐证据，`kind=inferred` 的网格和聊天侧别均为推断。居中的聊天项或归属不明时标为待核。
 
 文字和表格模式使用可选的 `rapidocr-onnxruntime`。本地验证过 1.2.3，其他环境请根据 Python 版本和平台选择兼容的安装包。识别前会摆正方向并将透明背景铺白。超长图分段送入引擎，根据原图位置合并重叠框，保留不同位置的相同文本。草稿按可见分隔线估计行列，密排、复杂底纹、无边框或合并单元格可能导致错列。核对金额等关键数据时应查看原图。
 
@@ -38,10 +59,12 @@ python scripts/smart_split_long_image.py --help
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-o`、`--out-dir` | `slices` | 允许复用目录，同名切片会被覆盖 |
+| `-o`、`--out-dir` | `slices` | 可复用目录，同名文件默认拒绝覆盖。统一入口 pdf 任务的 -o 为 PDF 路径 |
 | `--ratio` | 1.5 | 目标片高除以图片宽度 |
 | `--aspect-limit` | 2.2 | 高宽比超过阈值才切分，`--force` 可跳过判断 |
-| `--cut-policy` | `default` | 默认取窗口内最靠下的空白带。另可选 `widest` 或 `mid` |
+| `--cut-policy` | 原脚本 `default`，统一入口 `smart` | 传统模式取最靠下、最宽或最接近目标的空白带。smart 综合多页方案 |
+| `--boxes` | 无 | smart 可传同一原图的 UTF-8 文字框 JSON。贯穿切口的框受保护，无可行切口时仍可能硬切 |
+| `--overwrite` | 关闭 | 显式允许替换输出文件，仍拒绝输入冲突和多个输出写到同一位置 |
 | `--min-blank` | 6 | 连续空白带的最小高度，单位为像素 |
 | `--tolerance` | 12 | 空白带的亮度极差上限。底纹明显时可试 16 至 24 |
 | `--margin` | 0.03 | 检测空白时左右各忽略的宽度比例 |
@@ -52,9 +75,13 @@ python scripts/smart_split_long_image.py --help
 | `--seam-preview` | 关闭 | 为两片及以上的结果生成切缝核验图 |
 | `--json`、`-q` | 关闭 | 分别用于输出结构化结果或关闭进度提示 |
 
-**输出保护**　`--clean` 会在写入前删除指定目录中名称为 `slice_数字.png`、`.jpg` 或 `.jpeg` 的旧切片。只在确认这些文件均可删除时使用，避免把原图目录当成切片目录。
+**输出保护**　`--clean` 在本次切片成功后清理不再使用的 `slice_数字.png`、`.jpg` 或 `.jpeg` 文件。只在确认这些文件均可删除时使用。覆盖同名文件另需 `--overwrite`。命令在写入前检查所有目标路径，逐文件临时写入并发布。磁盘故障时先前成功的文件可能保留。
+
+**长图预算**　像素上限按输入宽高乘积检查。切片器按条带计算空白带，smart 在每一层保留最多 32 个起点，比较空白高度、目标距离、边缘底色、标题间距、硬切和尾片。PDF 分批编码，单批累计达到 1600 万像素后写出。Pillow 仍需要解码整张原图，大图请按可用内存降低 `--max-pixels`。超大核验图建议先分段处理。
 
 ### 看懂切片坐标
+
+整张网格表比页面更长时，smart 尝试把硬切位置移到只有细竖线的行间，并保留重叠。若没有可靠行间或可行的文字框间隙，会按目标高度硬切。分页后对照原图核对表头和跨页行。
 
 JSON 的 `slices` 按阅读顺序排列。每片范围为 `[y_start, y_end)`，即含起点、不含终点。`cut_type` 为 `original` 表示返回原图，`blank` 表示在空白处切开，`hard` 表示硬切，`eof` 表示最后一片。硬切后查看下一张的 `overlap_top`，该区域已经出现在上一张底部。
 
@@ -98,3 +125,17 @@ if first is not None:
 - 有侧边栏时可调整 `--margin`。水印和表格竖线可能让整段没有空白带，硬切处需要检查重叠。
 - 几何算法无法判断语义。浅色卡片内部的留白也可能被识别成边界，要求章节完整时请看候选图。
 - 输出中没有 `draft` 时，先看 `mode` 和 `reason`。若属于布局判断，可用 `--mode text` 重试。若本地 OCR 未安装，请在执行脚本的同一个 Python 环境安装 `requirements-ocr.txt`。
+
+## 离线评测
+
+基础测试只用 Pillow。安装可选依赖后可用以下命令进行真实引擎评测。Windows 示例使用本机已有的中文字体，其他系统可提供任意可用的中文字体文件。
+
+```bash
+python tests/benchmark_ocr.py
+python tests/benchmark_ocr.py --font C:/Windows/Fonts/msyh.ttc
+python tests/benchmark_ocr.py --manifest private/cases.json
+```
+
+首条核对行程图。第二条额外在临时目录生成模拟对话和带空格的无边框表。第三条附加自有脱敏样本。清单示例为 `[{"image":"sample.png","mode":"table","expected":"truth.tsv"}]`，路径相对清单目录。对照文本使用 UTF-8，表格以制表符分列。不要把个人原图、草稿或清单提交到仓库。
+
+输出逐例给出秒数、原图核验覆盖率、核验像素数和准确性。字符缺失与多余按去空白后的字符频数差计算，不能区分替换与独立增删。行序用相同行与有序匹配行的差估算。单元格按位置逐项比较。对话基准使用常规核验以便比较，统一入口默认严格核验。真实引擎回归测试可设置环境变量 `LONG_IMAGE_TEST_OCR=1` 后执行完整单元测试。
